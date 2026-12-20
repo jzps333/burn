@@ -1480,6 +1480,11 @@ loading those checkpoints by filtering to `linear_inner` and `linear_outer`.
   [#6001](https://github.com/tracel-ai/burn/pull/6001),
   [#6029](https://github.com/tracel-ai/burn/pull/6029))
 
+- On Flex, a sample with no frames now has a CTC loss of 0 for an empty target and `+inf`
+  otherwise, as in PyTorch, and a zero gradient. It previously read the padded first frame, and
+  `log_probs` with an empty time dimension panicked.
+  ([#6948](https://github.com/tracel-ai/burn/issues/6948))
+
 #### Dataloader prefetch
 
 A multi-threaded dataloader now queues at most two finished batches per worker ahead of the

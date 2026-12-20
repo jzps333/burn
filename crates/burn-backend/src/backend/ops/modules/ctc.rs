@@ -28,14 +28,23 @@ pub fn ctc_loss_default<B: Backend>(
     target_lengths: IntTensor<B>,
     blank: usize,
 ) -> FloatTensor<B> {
+    let [max_input_length, batch_size, _] = log_probs.shape().dims::<3>();
+    if max_input_length == 0 {
+        // Adding the (empty) sum of `log_probs` keeps the loss attached to it for autodiff.
+        let attached = B::float_sum_dims(log_probs.clone(), &[0, 2]);
+        let attached = B::float_reshape(attached, Shape::new([batch_size]));
+        let empty = empty_input_loss::<B>(target_lengths, &log_probs);
+        return B::float_add(empty, attached);
+    }
+
     let alpha = AlphaCtx::<B>::compute(
         log_probs,
         &targets,
-        input_lengths,
+        input_lengths.clone(),
         target_lengths.clone(),
         blank,
     );
-    extract_loss::<B>(&alpha, target_lengths)
+    extract_loss::<B>(&alpha, input_lengths, target_lengths)
 }
 
 /// Compose the CTC gradient w.r.t. `log_probs` from pre-computed alpha, beta, and nll.
@@ -193,6 +202,13 @@ pub fn ctc_loss_backward_default<B: Backend>(
     blank: usize,
 ) -> FloatTensor<B> {
     let [max_input_length, batch_size, num_classes] = log_probs.shape().dims::<3>();
+    if max_input_length == 0 {
+        return B::float_zeros(
+            log_probs.shape(),
+            &log_probs.device(),
+            log_probs.dtype().into(),
+        );
+    }
     let max_target_len = targets.shape().dims::<2>()[1];
     let max_l_prime_len = 2 * max_target_len + 1;
     let settings = get_or_init_device_settings::<B>(&log_probs.device());
@@ -204,7 +220,7 @@ pub fn ctc_loss_backward_default<B: Backend>(
         target_lengths.clone(),
         blank,
     );
-    let nll = extract_loss::<B>(&alpha, target_lengths.clone());
+    let nll = extract_loss::<B>(&alpha, input_lengths.clone(), target_lengths.clone());
 
     // frames[t, n]: the frame of sample n that step t of its reversed sequence reads.
     let frames = B::int_swap_dims(
@@ -548,7 +564,11 @@ impl<B: Backend> AlphaCtx<B> {
 }
 
 /// Extract the per-sample loss from the last alpha row.
-fn extract_loss<B: Backend>(alpha: &AlphaCtx<B>, target_lengths: IntTensor<B>) -> FloatTensor<B> {
+fn extract_loss<B: Backend>(
+    alpha: &AlphaCtx<B>,
+    input_lengths: IntTensor<B>,
+    target_lengths: IntTensor<B>,
+) -> FloatTensor<B> {
     let log_alpha_shape = alpha.last.shape();
     let [batch_size, _] = log_alpha_shape.dims::<2>();
     let settings = get_or_init_device_settings::<B>(&alpha.last.device());
@@ -567,7 +587,7 @@ fn extract_loss<B: Backend>(alpha: &AlphaCtx<B>, target_lengths: IntTensor<B>) -
     let log_alpha_last_label = B::float_reshape(log_alpha_last_label, Shape::new([batch_size]));
 
     // For target_lengths == 0, last_label is meaningless: substitute -inf.
-    let target_len_zero = B::int_equal_elem(target_lengths, 0.into(), settings.bool_dtype);
+    let target_len_zero = B::int_equal_elem(target_lengths.clone(), 0.into(), settings.bool_dtype);
     let log_alpha_last_label = B::float_mask_fill(
         log_alpha_last_label,
         target_len_zero,
@@ -579,7 +599,29 @@ fn extract_loss<B: Backend>(alpha: &AlphaCtx<B>, target_lengths: IntTensor<B>) -
         log_alpha_last_label,
         settings.bool_dtype,
     );
-    B::float_neg(log_likelihood)
+
+    // The alpha recursion always reads frame 0, so samples without frames take their value here.
+    let no_frames = B::int_equal_elem(input_lengths, 0.into(), settings.bool_dtype);
+    let empty_loss = empty_input_loss::<B>(target_lengths, &alpha.last);
+    B::float_mask_where(B::float_neg(log_likelihood), no_frames, empty_loss)
+}
+
+/// Per-sample loss without frames: only the empty alignment exists, so the loss is 0 for an
+/// empty target and +inf otherwise. `like` gives the device and float dtype.
+fn empty_input_loss<B: Backend>(
+    target_lengths: IntTensor<B>,
+    like: &FloatTensor<B>,
+) -> FloatTensor<B> {
+    let batch_size = target_lengths.shape().dims::<1>()[0];
+    let settings = get_or_init_device_settings::<B>(&like.device());
+    let target_len_zero = B::int_equal_elem(target_lengths, 0.into(), settings.bool_dtype);
+    let infinite = B::float_full(
+        Shape::new([batch_size]),
+        f32::INFINITY.into(),
+        &like.device(),
+        like.dtype().into(),
+    );
+    B::float_mask_fill(infinite, target_len_zero, 0.0.into())
 }
 
 /// Insert blank labels between each target label: [b, l1, b, l2, ..., b]

@@ -50,6 +50,37 @@ fn test_ctc_loss_empty_target() {
 }
 
 #[test]
+fn test_ctc_loss_empty_input() {
+    // N=3, C=2, blank=0, targets [], [1], [1]. A sample with no frames has only the empty
+    // alignment: loss 0 for an empty target and +inf otherwise, as in PyTorch. The padded
+    // case keeps a frame for sample 1 (loss -ln P(1) = 1.514); the T=0 case has no frames at all.
+    let padded = TestTensor::<3>::from([[[-1.514f32, -0.2], [-0.3, -1.514], [-0.5, -0.9]]]);
+    let no_time = TestTensor::<3>::from_data(
+        burn_tensor::TensorData::new(Vec::<f32>::new(), [0, 3, 2]),
+        &Default::default(),
+    );
+    let cases = [
+        (padded, [0, 1, 0], [0.0, 1.514, f32::INFINITY]),
+        (no_time, [0, 0, 0], [0.0, f32::INFINITY, f32::INFINITY]),
+    ];
+
+    for (log_probs, input_lengths, expected) in cases {
+        let targets = TestTensorInt::<2>::from([[0], [1], [1]]);
+        let input_lengths = TestTensorInt::<1>::from(input_lengths);
+        let target_lengths = TestTensorInt::<1>::from([0, 1, 1]);
+
+        let loss = ctc_loss(log_probs, targets, input_lengths, target_lengths, 0);
+        let values = loss.into_data().iter::<f32>().collect::<Vec<_>>();
+
+        let close = |(v, e): (&f32, &f32)| v == e || (v - e).abs() < 1e-3;
+        assert!(
+            values.iter().zip(&expected).all(close),
+            "expected {expected:?}, got {values:?}"
+        );
+    }
+}
+
+#[test]
 fn test_ctc_loss_uniform() {
     // T=3, N=1, C=2, blank=0, target=[1, 1], uniform P = 1/2.
     // Only valid path is (1, 0, 1) with prob (1/2)^3.

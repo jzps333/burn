@@ -626,6 +626,47 @@ fn test_ctc_loss_grad_empty_target() {
         .assert_approx_eq::<FloatElem>(&expected, Tolerance::rel_abs(1e-4, 1e-4));
 }
 
+/// A sample with no frames reads none of the logits, so its gradient is zero. The one-frame
+/// sample with target [1] has gradient `softmax - onehot(1)` w.r.t. its logits.
+#[test]
+fn test_ctc_loss_grad_empty_input() {
+    let device = AutodiffDevice::new();
+    let logits =
+        TestTensor::<3>::from_data(TensorData::from([[[0.5f32, -0.3], [0.2, 0.7]]]), &device)
+            .require_grad();
+    let log_probs = log_softmax(logits.clone(), 2);
+    let targets = TestTensorInt::<2>::from_data(TensorData::from([[0_i64], [1]]), &device);
+    let input_lengths = TestTensorInt::<1>::from_data(TensorData::from([0_i64, 1]), &device);
+    let target_lengths = TestTensorInt::<1>::from_data(TensorData::from([0_i64, 1]), &device);
+
+    let loss = ctc_loss(
+        log_probs,
+        targets.clone(),
+        input_lengths,
+        target_lengths.clone(),
+        0,
+    )
+    .sum();
+    let grads = loss.backward();
+
+    // softmax([0.2, 0.7]) = [0.377541, 0.622459]
+    let expected = TensorData::from([[[0.0f32, 0.0], [0.377541, -0.377541]]]);
+    logits
+        .grad(&grads)
+        .unwrap()
+        .into_data()
+        .assert_approx_eq::<FloatElem>(&expected, Tolerance::rel_abs(1e-4, 1e-4));
+
+    // An empty time dimension: no sample has frames, and the gradient is empty.
+    let logits = TestTensor::<3>::from_data(TensorData::new(Vec::<f32>::new(), [0, 2, 2]), &device)
+        .require_grad();
+    let input_lengths = TestTensorInt::<1>::from_data(TensorData::from([0_i64, 0]), &device);
+    let log_probs = log_softmax(logits.clone(), 2);
+    let loss = ctc_loss(log_probs, targets, input_lengths, target_lengths, 0).sum();
+    let grads = loss.backward();
+    assert_eq!(logits.grad(&grads).unwrap().dims(), [0, 2, 2]);
+}
+
 /// Regression guard for NaN gradient on unreachable targets, driven through
 /// `.backward()` rather than a direct `ctc_loss_backward` call. The direct-path
 /// version is covered by `test_ctc_loss_backward_unreachable_is_finite`; this
